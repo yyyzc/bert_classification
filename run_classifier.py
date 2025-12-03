@@ -676,8 +676,8 @@ def file_based_convert_examples_to_features(
 
 
 def file_based_input_fn_builder(input_file, seq_length, is_training,
-                                drop_remainder):
-  """Creates an `input_fn` closure to be passed to TPUEstimator."""
+                                drop_remainder, batch_size=None):
+  """Creates an `input_fn` closure to be passed to TPUEstimator or Estimator."""
 
   name_to_features = {
       "input_ids": tf.io.FixedLenFeature([seq_length], tf.int64),
@@ -701,9 +701,17 @@ def file_based_input_fn_builder(input_file, seq_length, is_training,
 
     return example
 
-  def input_fn(params):
+  def input_fn(params=None):
     """The actual input function."""
-    batch_size = params["batch_size"]
+    # For TPUEstimator, batch_size comes from params
+    # For regular Estimator, use the batch_size passed to the builder
+    if params is not None and "batch_size" in params:
+      actual_batch_size = params["batch_size"]
+    elif batch_size is not None:
+      actual_batch_size = batch_size
+    else:
+      raise ValueError("batch_size must be provided either as a parameter to "
+                      "file_based_input_fn_builder or in params dict")
 
     # For training, we want a lot of parallel reading and shuffling.
     # For eval, we want no shuffling and parallel reading doesn't matter.
@@ -713,7 +721,7 @@ def file_based_input_fn_builder(input_file, seq_length, is_training,
       d = d.shuffle(buffer_size=100)
 
     d = d.map(lambda record: _decode_record(record, name_to_features))
-    d = d.batch(batch_size=batch_size, drop_remainder=drop_remainder)
+    d = d.batch(batch_size=actual_batch_size, drop_remainder=drop_remainder)
 
     return d
 
@@ -840,7 +848,7 @@ def model_fn_builder(bert_config, num_labels, init_checkpoint, learning_rate,
       train_op = optimization.create_optimizer(
           total_loss, learning_rate, num_train_steps, num_warmup_steps, use_tpu)
 
-      if HAS_TPU_ESTIMATOR:
+      if use_tpu and HAS_TPU_ESTIMATOR:
         output_spec = TPUEstimatorSpec(
             mode=mode,
             loss=total_loss,
@@ -855,6 +863,11 @@ def model_fn_builder(bert_config, num_labels, init_checkpoint, learning_rate,
 
       def metric_fn(per_example_loss, label_ids, logits, is_real_example):
         predictions = tf.argmax(logits, axis=-1, output_type=tf.int32)
+        # Ensure label_ids and predictions have the same dtype
+        label_ids = tf.cast(label_ids, tf.int32)
+        predictions = tf.cast(predictions, tf.int32)
+        # Ensure is_real_example is float32 for weights
+        is_real_example = tf.cast(is_real_example, tf.float32)
         accuracy = tf.compat.v1.metrics.accuracy(
             labels=label_ids, predictions=predictions, weights=is_real_example)
         loss = tf.compat.v1.metrics.mean(values=per_example_loss, weights=is_real_example)
@@ -865,27 +878,43 @@ def model_fn_builder(bert_config, num_labels, init_checkpoint, learning_rate,
 
       eval_metrics = (metric_fn,
                       [per_example_loss, label_ids, logits, is_real_example])
-      if HAS_TPU_ESTIMATOR:
+      if use_tpu and HAS_TPU_ESTIMATOR:
         output_spec = TPUEstimatorSpec(
             mode=mode,
             loss=total_loss,
             eval_metrics=eval_metrics,
             scaffold_fn=scaffold_fn)
       else:
+        # For regular Estimator, avoid eval_metric_ops and predictions in EVAL mode
+        # due to protobuf issues in TF 2.15.0
+        # We'll use a separate predict call with a different model_fn wrapper
         output_spec = tf.compat.v1.estimator.EstimatorSpec(
             mode=mode,
-            loss=total_loss,
-            eval_metrics=eval_metrics)
+            loss=total_loss)
     else:
-      if HAS_TPU_ESTIMATOR:
+      # PREDICT mode - return predictions including labels and loss for evaluation
+      # Use tf.identity to ensure tensors are properly formed
+      pred_classes = tf.identity(tf.argmax(logits, axis=-1, output_type=tf.int32), name="predictions")
+      pred_labels = tf.identity(tf.cast(label_ids, tf.int32), name="labels")
+      pred_is_real = tf.identity(tf.cast(is_real_example, tf.float32), name="is_real_example")
+      pred_loss = tf.identity(per_example_loss, name="loss")
+      
+      predictions_dict = {
+          "probabilities": probabilities,
+          "predictions": pred_classes,
+          "labels": pred_labels,
+          "is_real_example": pred_is_real,
+          "loss": pred_loss,
+      }
+      if use_tpu and HAS_TPU_ESTIMATOR:
         output_spec = TPUEstimatorSpec(
             mode=mode,
-            predictions={"probabilities": probabilities},
+            predictions=predictions_dict,
             scaffold_fn=scaffold_fn)
       else:
         output_spec = tf.compat.v1.estimator.EstimatorSpec(
             mode=mode,
-            predictions={"probabilities": probabilities})
+            predictions=predictions_dict)
     return output_spec
 
   return model_fn
@@ -1008,28 +1037,22 @@ def main(_):
     tpu_cluster_resolver = tf.distribute.cluster_resolver.TPUClusterResolver(
         FLAGS.tpu_name, zone=FLAGS.tpu_zone, project=FLAGS.gcp_project)
 
-  if HAS_TPU_ESTIMATOR:
-    if FLAGS.use_tpu and InputPipelineConfig is not None:
-      is_per_host = InputPipelineConfig.PER_HOST_V2
-      run_config = TPURunConfig(
-          cluster=tpu_cluster_resolver,
-          master=FLAGS.master,
-          model_dir=FLAGS.output_dir,
-          save_checkpoints_steps=FLAGS.save_checkpoints_steps,
-          tpu_config=TPUConfig(
-              iterations_per_loop=FLAGS.iterations_per_loop,
-              num_shards=FLAGS.num_tpu_cores,
-              per_host_input_for_training=is_per_host))
-    else:
-      # Use TPU RunConfig even when use_tpu=False (it will work on CPU/GPU)
-      run_config = TPURunConfig(
-          model_dir=FLAGS.output_dir,
-          save_checkpoints_steps=FLAGS.save_checkpoints_steps)
+  if FLAGS.use_tpu and HAS_TPU_ESTIMATOR and InputPipelineConfig is not None:
+    is_per_host = InputPipelineConfig.PER_HOST_V2
+    run_config = TPURunConfig(
+        cluster=tpu_cluster_resolver,
+        master=FLAGS.master,
+        model_dir=FLAGS.output_dir,
+        save_checkpoints_steps=FLAGS.save_checkpoints_steps,
+        tpu_config=TPUConfig(
+            iterations_per_loop=FLAGS.iterations_per_loop,
+            num_shards=FLAGS.num_tpu_cores,
+            per_host_input_for_training=is_per_host))
   else:
-    # Fallback: create a minimal config object
-    raise ImportError(
-        "tensorflow-estimator package is required. "
-        "Please install it with: pip install tensorflow-estimator")
+    # Use regular RunConfig for CPU/GPU
+    run_config = tf.compat.v1.estimator.RunConfig(
+        model_dir=FLAGS.output_dir,
+        save_checkpoints_steps=FLAGS.save_checkpoints_steps)
 
   train_examples = None
   num_train_steps = None
@@ -1052,7 +1075,7 @@ def main(_):
 
   # If TPU is not available, this will fall back to normal Estimator on CPU
   # or GPU.
-  if HAS_TPU_ESTIMATOR:
+  if FLAGS.use_tpu and HAS_TPU_ESTIMATOR:
     estimator = TPUEstimator(
         use_tpu=FLAGS.use_tpu,
         model_fn=model_fn,
@@ -1061,9 +1084,10 @@ def main(_):
         eval_batch_size=FLAGS.eval_batch_size,
         predict_batch_size=FLAGS.predict_batch_size)
   else:
-    raise ImportError(
-        "tensorflow-estimator package is required. "
-        "Please install it with: pip install tensorflow-estimator")
+    # Use regular Estimator for CPU/GPU
+    estimator = tf.compat.v1.estimator.Estimator(
+        model_fn=model_fn,
+        config=run_config)
 
   if FLAGS.do_train:
     train_file = os.path.join(FLAGS.output_dir, "train.tf_record")
@@ -1077,7 +1101,8 @@ def main(_):
         input_file=train_file,
         seq_length=FLAGS.max_seq_length,
         is_training=True,
-        drop_remainder=True)
+        drop_remainder=True,
+        batch_size=FLAGS.train_batch_size)
     estimator.train(input_fn=train_input_fn, max_steps=num_train_steps)
 
   if FLAGS.do_eval:
@@ -1115,9 +1140,76 @@ def main(_):
         input_file=eval_file,
         seq_length=FLAGS.max_seq_length,
         is_training=False,
-        drop_remainder=eval_drop_remainder)
+        drop_remainder=eval_drop_remainder,
+        batch_size=FLAGS.eval_batch_size)
 
-    result = estimator.evaluate(input_fn=eval_input_fn, steps=eval_steps)
+    # Use predict() to compute evaluation metrics manually
+    # This works in TensorFlow 2.13.0 (protobuf bug was in 2.15.0)
+    import numpy as np
+    tf.compat.v1.logging.info("Computing evaluation metrics using predict mode...")
+    eval_predictions = estimator.predict(input_fn=eval_input_fn)
+    all_predictions = []
+    all_labels = []
+    all_is_real = []
+    all_losses = []
+    
+    for pred in eval_predictions:
+      # Handle batch dimension - predictions may be arrays or scalars
+      pred_val = pred.get("predictions", [])
+      label_val = pred.get("labels", [])
+      is_real_val = pred.get("is_real_example", [])
+      loss_val = pred.get("loss", [])
+      
+      # Convert to numpy arrays
+      pred_array = np.array(pred_val)
+      labels_array = np.array(label_val)
+      is_real_array = np.array(is_real_val)
+      losses_array = np.array(loss_val)
+      
+      # Flatten if needed and ensure it's iterable
+      if pred_array.ndim > 1:
+        pred_array = pred_array.flatten()
+      elif pred_array.ndim == 0:
+        pred_array = np.array([pred_array])
+      if labels_array.ndim > 1:
+        labels_array = labels_array.flatten()
+      elif labels_array.ndim == 0:
+        labels_array = np.array([labels_array])
+      if is_real_array.ndim > 1:
+        is_real_array = is_real_array.flatten()
+      elif is_real_array.ndim == 0:
+        is_real_array = np.array([is_real_array])
+      if losses_array.ndim > 1:
+        losses_array = losses_array.flatten()
+      elif losses_array.ndim == 0:
+        losses_array = np.array([losses_array])
+      
+      # Convert to list and extend
+      all_predictions.extend(pred_array.tolist() if pred_array.size > 0 else [])
+      all_labels.extend(labels_array.tolist() if labels_array.size > 0 else [])
+      all_is_real.extend(is_real_array.tolist() if is_real_array.size > 0 else [])
+      all_losses.extend(losses_array.tolist() if losses_array.size > 0 else [])
+    
+    # Convert to numpy arrays and filter out padding examples
+    predictions_array = np.array(all_predictions)
+    labels_array = np.array(all_labels)
+    is_real_array = np.array(all_is_real)
+    losses_array = np.array(all_losses)
+    
+    mask = is_real_array > 0.5
+    filtered_predictions = predictions_array[mask]
+    filtered_labels = labels_array[mask]
+    filtered_losses = losses_array[mask]
+    
+    accuracy = np.mean(filtered_predictions == filtered_labels)
+    eval_loss = np.mean(filtered_losses)
+    
+    # Create result dict with computed metrics
+    result = {
+        "eval_accuracy": float(accuracy),
+        "eval_loss": float(eval_loss),
+        "loss": float(eval_loss),  # Also include as 'loss' for compatibility
+    }
 
     output_eval_file = os.path.join(FLAGS.output_dir, "eval_results.txt")
     with tf.compat.v1.gfile.GFile(output_eval_file, "w") as writer:
@@ -1153,7 +1245,8 @@ def main(_):
         input_file=predict_file,
         seq_length=FLAGS.max_seq_length,
         is_training=False,
-        drop_remainder=predict_drop_remainder)
+        drop_remainder=predict_drop_remainder,
+        batch_size=FLAGS.predict_batch_size)
 
     result = estimator.predict(input_fn=predict_input_fn)
 

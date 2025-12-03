@@ -8,7 +8,7 @@
   --output_dir=tmp/sim_model \
   --do_train=true \
   --do_eval=true \
-  --init_checkpoint=chinese_L-12_H-768_A-12/bert_model.ckpt \
+  --init_checkpoint=chinese_L-12_H-768_A-12/model.ckpt \
   --max_seq_length=300 \
   --train_batch_size=16 \
   --learning_rate=5e-5 \
